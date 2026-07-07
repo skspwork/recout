@@ -1,0 +1,58 @@
+[package]
+name = "whisper-notes"
+version = "0.1.0"
+description = "Record, transcribe locally with Whisper, and manage your transcript history."
+authors = ["Whisper Notes contributors"]
+edition = "2021"
+rust-version = "1.77"
+
+# The `_lib` name lets us share code between the binary (main.rs) and, later,
+# integration tests / mobile entrypoints. See lib.rs.
+[lib]
+name = "whisper_notes_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+
+# Persistence: metadata + full-text search. `bundled` compiles SQLite from
+# source (needs only a C compiler — MSVC on Windows), no system lib required.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+uuid = { version = "1", features = ["v4"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Model download (Phase 1): streaming HTTP with progress. rustls avoids a
+# system OpenSSL dependency on Windows/macOS.
+reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "macros"] }
+futures-util = "0.3"
+
+# Transcription (Phase 2). whisper-rs builds whisper.cpp from source (needs
+# CMake + a C/C++ toolchain + libclang for bindgen — see README). hound reads
+# WAV; rubato resamples arbitrary sample rates down to the required 16 kHz.
+whisper-rs = "0.16"
+hound = "3"
+rubato = "0.15"
+
+# Recording (Phase 3): cross-platform audio capture.
+cpal = "0.15"
+
+# Auto-update (Phase 6): checks GitHub Releases latest.json, verifies the
+# minisign signature, downloads & installs; process plugin relaunches the app.
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+
+[features]
+# By default Tauri runs in production mode; the CLI toggles this in dev.
+custom-protocol = ["tauri/custom-protocol"]

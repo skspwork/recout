@@ -1,0 +1,35 @@
+# Node / frontend
+node_modules
+dist
+dist-ssr
+*.local
+.vite
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/gen/schemas
+
+# Whisper models are large — never commit them (spec §14.3).
+# Downloaded at runtime into the app data dir; this ignore covers any that
+# land in-tree during dev.
+*.bin
+models/
+*.ggml
+ggml-*.bin
+
+# Signing keys & secrets — never commit (spec §14.6)
+*.key
+*.key.pub
+.tauri/
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea
+.vscode/*
+!.vscode/extensions.json
+
+# Logs
+*.log

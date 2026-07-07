@@ -1,0 +1,87 @@
+name: release
+
+# Push a version tag (e.g. v1.2.3) to build all platforms, sign the update
+# artifacts (minisign), create a GitHub Release, and publish latest.json so
+# existing installs auto-update. See README "Releasing".
+#
+# NOTE: set the updater endpoint in src-tauri/tauri.conf.json to this repo
+# (replace OWNER/REPO), and add these repo secrets:
+#   TAURI_SIGNING_PRIVATE_KEY           (contents of .tauri/whisper-notes.key)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  (its password; empty string if none)
+#
+# This is the UNSIGNED phase (no OS code signing yet). macOS/Windows signing is
+# added later (spec §11): macOS by adding the APPLE_* secrets to this job;
+# Windows by moving it to a dedicated SignPath job (spec §11.3).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  publish-tauri:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest # Apple Silicon
+            args: "--target aarch64-apple-darwin"
+          - platform: macos-latest # Intel
+            args: "--target x86_64-apple-darwin"
+          - platform: windows-latest
+            args: ""
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      # whisper-rs builds whisper.cpp: needs CMake + LLVM/libclang for bindgen.
+      # The GitHub macOS/Windows runners ship CMake; LLVM is installed here.
+      - name: Install LLVM (Windows)
+        if: matrix.platform == 'windows-latest'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "18"
+
+      - name: Cache cargo
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Build & release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # --- Updater signing (minisign) — REQUIRED for auto-update ---
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # --- macOS code signing + notarization (Phase 8; harmless if unset) ---
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "Whisper Notes ${{ github.ref_name }}"
+          releaseBody: "See the assets below to download and install. Existing installs update automatically."
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true # publishes latest.json (the update manifest)
+          args: ${{ matrix.args }}
