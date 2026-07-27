@@ -102,6 +102,7 @@ pub struct NewTranscription {
     pub duration_ms: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    pub recording_id: Option<String>,
     pub segments: Vec<Segment>,
 }
 
@@ -132,7 +133,44 @@ pub struct TranscriptionDetail {
     pub duration_ms: i64,
     pub created_at: i64,
     pub updated_at: i64,
+    pub recording_id: Option<String>,
     pub segments: Vec<Segment>,
+}
+
+// ---- Recordings ------------------------------------------------------------
+//
+// A recording is the audio artifact itself: captured from the mic or imported
+// from a file, always stored as a canonical 16 kHz mono WAV under
+// `app_data_dir/recordings`. It exists independently of any transcription — the
+// user picks one from the list and transcribes it (zero, one, or many times).
+
+/// A recording ready to persist.
+pub struct NewRecording {
+    pub id: String,
+    pub name: String,
+    pub audio_path: String,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    /// "mic" (captured here) or "import" (brought in from a file).
+    pub source: String,
+    pub created_at: i64,
+}
+
+/// A recording as shown in the recordings list.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recording {
+    pub id: String,
+    pub name: String,
+    pub audio_path: String,
+    pub duration_ms: i64,
+    pub size_bytes: i64,
+    pub source: String,
+    pub created_at: i64,
+    /// How many transcriptions have been produced from this recording.
+    pub transcription_count: i64,
+    /// The newest of those, so the list can jump straight to it.
+    pub latest_transcription_id: Option<String>,
 }
 
 impl Db {
@@ -141,8 +179,8 @@ impl Db {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO transcriptions
-                 (id,title,text,language,model,audio_path,duration_ms,created_at,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                 (id,title,text,language,model,audio_path,duration_ms,created_at,updated_at,recording_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     t.id,
                     t.title,
@@ -152,7 +190,8 @@ impl Db {
                     t.audio_path,
                     t.duration_ms,
                     t.created_at,
-                    t.updated_at
+                    t.updated_at,
+                    t.recording_id
                 ],
             )?;
             {
@@ -241,6 +280,7 @@ impl Db {
                             duration_ms: r.get("duration_ms")?,
                             created_at: r.get("created_at")?,
                             updated_at: r.get("updated_at")?,
+                            recording_id: r.get("recording_id")?,
                             segments: Vec::new(),
                         })
                     },
@@ -280,19 +320,95 @@ impl Db {
         Ok(())
     }
 
-    /// Delete a transcription (segments cascade) and return its audio path so
-    /// the caller can remove the file.
-    pub fn delete_transcription(&self, id: &str) -> AppResult<String> {
+    /// Delete a transcription (segments cascade). The audio file is *not*
+    /// removed: it belongs to the recording, which may have other transcriptions
+    /// and outlives them all until the user deletes it from the recordings list.
+    pub fn delete_transcription(&self, id: &str) -> AppResult<()> {
+        let n = self.with_conn(|conn| {
+            Ok(conn.execute("DELETE FROM transcriptions WHERE id = ?1", params![id])?)
+        })?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("transcription {id}")));
+        }
+        Ok(())
+    }
+
+    // ---- Recordings --------------------------------------------------------
+
+    pub fn insert_recording(&self, r: &NewRecording) -> AppResult<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO recordings
+                 (id,name,audio_path,duration_ms,size_bytes,source,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    r.id,
+                    r.name,
+                    r.audio_path,
+                    r.duration_ms,
+                    r.size_bytes,
+                    r.source,
+                    r.created_at
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Recordings newest first, each carrying its transcription count and the
+    /// newest transcription's id. `query` filters by name (case-insensitive
+    /// substring) — the list is small, so LIKE is enough; FTS stays for the
+    /// transcript bodies.
+    pub fn list_recordings(&self, query: Option<&str>) -> AppResult<Vec<Recording>> {
+        self.with_conn(|conn| {
+            let like = match query.map(str::trim).filter(|q| !q.is_empty()) {
+                Some(q) => format!("%{}%", like_escape(q)),
+                None => "%".to_string(),
+            };
+            let mut stmt = conn.prepare(RECORDING_SELECT)?;
+            let rows = stmt
+                .query_map(params![like], map_recording)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn get_recording(&self, id: &str) -> AppResult<Recording> {
+        self.with_conn(|conn| {
+            conn.query_row(RECORDING_SELECT_ONE, params![id], map_recording)
+                .optional()?
+                .ok_or_else(|| AppError::NotFound(format!("recording {id}")))
+        })
+    }
+
+    pub fn rename_recording(&self, id: &str, name: &str) -> AppResult<()> {
+        let n = self.with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE recordings SET name = ?2 WHERE id = ?1",
+                params![id, name],
+            )?)
+        })?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("recording {id}")));
+        }
+        Ok(())
+    }
+
+    /// Delete a recording row and return its audio path so the caller can remove
+    /// the file. Transcriptions made from it survive (their `recording_id` is
+    /// nulled by the FK) — the transcript is the artifact worth keeping, and the
+    /// user may well be deleting the recording to reclaim the disk space.
+    pub fn delete_recording(&self, id: &str) -> AppResult<String> {
         self.with_conn(|conn| {
             let audio_path: String = conn
                 .query_row(
-                    "SELECT audio_path FROM transcriptions WHERE id = ?1",
+                    "SELECT audio_path FROM recordings WHERE id = ?1",
                     params![id],
                     |r| r.get(0),
                 )
                 .optional()?
-                .ok_or_else(|| AppError::NotFound(format!("transcription {id}")))?;
-            conn.execute("DELETE FROM transcriptions WHERE id = ?1", params![id])?;
+                .ok_or_else(|| AppError::NotFound(format!("recording {id}")))?;
+            conn.execute("DELETE FROM recordings WHERE id = ?1", params![id])?;
             Ok(audio_path)
         })
     }
@@ -322,6 +438,57 @@ impl Db {
             Ok(())
         })
     }
+}
+
+/// A recording plus its transcription rollup, filtered by name (`?1` is a LIKE
+/// pattern; pass `%` to match everything). The correlated subqueries keep this
+/// to one round-trip; the recordings list is small (hundreds, not millions).
+const RECORDING_SELECT: &str = "
+    SELECT r.*,
+           (SELECT count(*) FROM transcriptions t WHERE t.recording_id = r.id)
+               AS transcription_count,
+           (SELECT t.id FROM transcriptions t WHERE t.recording_id = r.id
+            ORDER BY t.created_at DESC LIMIT 1)
+               AS latest_transcription_id
+    FROM recordings r
+    WHERE r.name LIKE ?1 ESCAPE '\\'
+    ORDER BY r.created_at DESC";
+
+const RECORDING_SELECT_ONE: &str = "
+    SELECT r.*,
+           (SELECT count(*) FROM transcriptions t WHERE t.recording_id = r.id)
+               AS transcription_count,
+           (SELECT t.id FROM transcriptions t WHERE t.recording_id = r.id
+            ORDER BY t.created_at DESC LIMIT 1)
+               AS latest_transcription_id
+    FROM recordings r
+    WHERE r.id = ?1";
+
+fn map_recording(r: &rusqlite::Row) -> rusqlite::Result<Recording> {
+    Ok(Recording {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        audio_path: r.get("audio_path")?,
+        duration_ms: r.get("duration_ms")?,
+        size_bytes: r.get("size_bytes")?,
+        source: r.get("source")?,
+        created_at: r.get("created_at")?,
+        transcription_count: r.get("transcription_count")?,
+        latest_transcription_id: r.get("latest_transcription_id")?,
+    })
+}
+
+/// Escape LIKE wildcards so a name search for "50%" doesn't match everything.
+/// Pairs with `ESCAPE '\'` in the query.
+fn like_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Build a safe FTS5 MATCH expression from user input: split into tokens and
@@ -415,6 +582,36 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
+    // ---- v2: recordings become first-class ----------------------------------
+    // Audio is no longer a by-product of transcribing: it's captured (or
+    // imported), saved, listed, and *then* transcribed on demand — possibly more
+    // than once. A transcription now points back at the recording it came from
+    // (ON DELETE SET NULL: deleting the audio keeps the transcript).
+    //
+    // Existing rows are backfilled so a user upgrading from v1 finds their past
+    // audio already in the new list. size_bytes is 0 for those — unknown, and
+    // the UI omits it rather than stat'ing every file on every list.
+    r#"
+    CREATE TABLE recordings (
+        id           TEXT PRIMARY KEY,
+        name         TEXT NOT NULL,
+        audio_path   TEXT NOT NULL,
+        duration_ms  INTEGER NOT NULL,
+        size_bytes   INTEGER NOT NULL,
+        source       TEXT NOT NULL,
+        created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX idx_recordings_created ON recordings(created_at DESC);
+
+    ALTER TABLE transcriptions
+        ADD COLUMN recording_id TEXT REFERENCES recordings(id) ON DELETE SET NULL;
+    CREATE INDEX idx_transcriptions_recording ON transcriptions(recording_id);
+
+    INSERT INTO recordings (id,name,audio_path,duration_ms,size_bytes,source,created_at)
+        SELECT id, title, audio_path, duration_ms, 0, 'mic', created_at
+        FROM transcriptions;
+    UPDATE transcriptions SET recording_id = id;
+    "#,
 ];
 
 #[cfg(test)]
@@ -487,6 +684,7 @@ mod tests {
             duration_ms: 1000,
             created_at: 0,
             updated_at: 0,
+            recording_id: None,
             segments: vec![Segment {
                 idx: 0,
                 start_ms: 0,
@@ -532,11 +730,75 @@ mod tests {
             1
         );
 
-        // Delete returns the audio path and removes the row + FTS entry.
-        let path = db.delete_transcription("a").unwrap();
-        assert_eq!(path, "a.wav");
+        // Delete removes the row + FTS entry.
+        db.delete_transcription("a").unwrap();
         assert_eq!(db.list_transcriptions(None, 100, 0).unwrap().len(), 1);
         assert!(db.get_transcription("a").is_err());
+    }
+
+    fn mk_rec(id: &str, name: &str) -> NewRecording {
+        NewRecording {
+            id: id.into(),
+            name: name.into(),
+            audio_path: format!("{id}.wav"),
+            duration_ms: 5000,
+            size_bytes: 160_044,
+            source: "mic".into(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn recordings_roundtrip_with_transcription_rollup() {
+        let db = temp_db();
+        db.insert_recording(&mk_rec("r1", "朝会 2026-07-13")).unwrap();
+        db.insert_recording(&mk_rec("r2", "インタビュー")).unwrap();
+
+        let all = db.list_recordings(None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|r| r.transcription_count == 0));
+        assert!(all.iter().all(|r| r.latest_transcription_id.is_none()));
+
+        // Name filter.
+        let hits = db.list_recordings(Some("朝会")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "r1");
+
+        // Transcribing the same recording twice rolls up on the row.
+        let mut t1 = mk("a", "First pass", "hello");
+        t1.recording_id = Some("r1".into());
+        t1.created_at = 10;
+        db.insert_transcription(&t1).unwrap();
+        let mut t2 = mk("b", "Second pass", "hello again");
+        t2.recording_id = Some("r1".into());
+        t2.created_at = 20;
+        db.insert_transcription(&t2).unwrap();
+
+        let r1 = db.get_recording("r1").unwrap();
+        assert_eq!(r1.transcription_count, 2);
+        assert_eq!(r1.latest_transcription_id.as_deref(), Some("b"));
+
+        db.rename_recording("r1", "定例朝会").unwrap();
+        assert_eq!(db.get_recording("r1").unwrap().name, "定例朝会");
+
+        // Deleting the recording frees the audio but keeps the transcripts,
+        // with their link nulled out.
+        let path = db.delete_recording("r1").unwrap();
+        assert_eq!(path, "r1.wav");
+        assert!(db.get_recording("r1").is_err());
+        assert_eq!(db.list_transcriptions(None, 100, 0).unwrap().len(), 2);
+        assert!(db.get_transcription("a").unwrap().recording_id.is_none());
+    }
+
+    #[test]
+    fn recording_name_search_escapes_like_wildcards() {
+        let db = temp_db();
+        db.insert_recording(&mk_rec("r1", "plain")).unwrap();
+        db.insert_recording(&mk_rec("r2", "100% done")).unwrap();
+        // "%" must be a literal, not a wildcard that matches every row.
+        let hits = db.list_recordings(Some("100%")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "r2");
     }
 
     #[test]

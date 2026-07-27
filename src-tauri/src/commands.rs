@@ -13,7 +13,9 @@ use tauri::{Emitter, Manager, State};
 use crate::audio;
 use crate::error::{AppError, AppResult};
 use crate::models::{self, ModelInfo};
-use crate::storage::{Db, NewTranscription, TranscriptionDetail, TranscriptionSummary};
+use crate::storage::{
+    Db, NewRecording, NewTranscription, Recording, TranscriptionDetail, TranscriptionSummary,
+};
 use crate::transcribe::{self, TranscribeOptions};
 
 /// Payload for the `transcribe://progress` event (0-100).
@@ -41,14 +43,17 @@ fn recordings_dir(app: &tauri::AppHandle) -> AppResult<PathBuf> {
     Ok(dir)
 }
 
-/// Derive a default title from the transcript text (first line, trimmed).
-fn default_title(text: &str) -> String {
+/// Derive a default title from the transcript text (first line, trimmed),
+/// falling back to the recording's name when the transcript is empty (silence).
+fn default_title(text: &str, fallback: &str) -> String {
     let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let t: String = first.trim().chars().take(48).collect();
-    if t.is_empty() {
-        "無題の文字起こし".to_string()
-    } else {
+    if !t.is_empty() {
         t
+    } else if !fallback.trim().is_empty() {
+        fallback.trim().to_string()
+    } else {
+        "無題の文字起こし".to_string()
     }
 }
 
@@ -99,48 +104,136 @@ pub fn delete_model(app: tauri::AppHandle, name: String) -> AppResult<()> {
     models::delete(&app, &name)
 }
 
+// ---- Recordings (the audio library) ---------------------------------------
+//
+// Recording and transcribing are separate steps: audio is captured or imported
+// into the library first, and the user later picks a recording from the list to
+// transcribe (zero, one, or several times, with different models).
+
+#[tauri::command]
+pub fn list_recordings(db: State<'_, Db>, query: Option<String>) -> AppResult<Vec<Recording>> {
+    db.list_recordings(query.as_deref())
+}
+
+#[tauri::command]
+pub fn get_recording(db: State<'_, Db>, id: String) -> AppResult<Recording> {
+    db.get_recording(&id)
+}
+
+#[tauri::command]
+pub fn rename_recording(db: State<'_, Db>, id: String, name: String) -> AppResult<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::InvalidArgument("名前を入力してください".into()));
+    }
+    db.rename_recording(&id, name)
+}
+
+/// Delete a recording and its audio file. Transcriptions made from it are kept
+/// (see `Db::delete_recording`).
+#[tauri::command]
+pub fn delete_recording(db: State<'_, Db>, id: String) -> AppResult<()> {
+    let audio_path = db.delete_recording(&id)?;
+    let _ = std::fs::remove_file(&audio_path);
+    Ok(())
+}
+
+/// Import an external audio file (wav/mp3/m4a/flac/ogg) into the library:
+/// decode, downmix + resample to canonical 16 kHz mono, and store a copy so the
+/// original can move or disappear without breaking us.
+#[tauri::command]
+pub async fn import_recording(
+    app: tauri::AppHandle,
+    src_path: String,
+    name: Option<String>,
+) -> AppResult<Recording> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let dest = recordings_dir(&app)?.join(format!("{id}.wav"));
+
+    let name = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            std::path::Path::new(&src_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "インポート音声".to_string());
+
+    let dest_bg = dest.clone();
+    let duration_ms = tauri::async_runtime::spawn_blocking(move || -> AppResult<i64> {
+        let (samples, duration_ms) =
+            transcribe::load_audio_16k_mono(std::path::Path::new(&src_path))?;
+        transcribe::write_wav_16k_mono(&dest_bg, &samples)?;
+        Ok(duration_ms)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("task join: {e}")))??;
+
+    save_recording(&app, id, name, dest, duration_ms, "import")
+}
+
+/// Read a recording's audio bytes (returned as an ArrayBuffer, not JSON) so the
+/// frontend can play it via a Blob URL.
+#[tauri::command]
+pub fn read_recording_audio(db: State<'_, Db>, id: String) -> AppResult<tauri::ipc::Response> {
+    let rec = db.get_recording(&id)?;
+    let bytes = std::fs::read(&rec.audio_path)
+        .map_err(|e| AppError::NotFound(format!("audio file: {e}")))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Insert a finished audio file into the library and return the new row.
+fn save_recording(
+    app: &tauri::AppHandle,
+    id: String,
+    name: String,
+    path: PathBuf,
+    duration_ms: i64,
+    source: &str,
+) -> AppResult<Recording> {
+    let size_bytes = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
+    let db = app.state::<Db>();
+    db.insert_recording(&NewRecording {
+        id: id.clone(),
+        name,
+        audio_path: path.display().to_string(),
+        duration_ms,
+        size_bytes,
+        source: source.to_string(),
+        created_at: now_ms(),
+    })?;
+    db.get_recording(&id)
+}
+
 // ---- Transcription + history (Phase 2) ------------------------------------
 
-/// Transcribe a WAV file: load + resample to 16 kHz mono, store a canonical
-/// copy, run whisper (on a blocking thread), persist, and return the detail.
-/// Progress arrives via the `transcribe://progress` event.
+/// Transcribe a recording from the library: run whisper on a blocking thread,
+/// persist the transcript linked back to the recording, and return the detail.
+/// Progress arrives via the `transcribe://progress` event. The recording itself
+/// is untouched, so it can be transcribed again with another model.
 #[tauri::command]
-pub async fn transcribe_file(
+pub async fn transcribe_recording(
     app: tauri::AppHandle,
-    audio_path: String,
+    recording_id: String,
     opts: TranscribeOptions,
 ) -> AppResult<TranscriptionDetail> {
+    let rec = app.state::<Db>().get_recording(&recording_id)?;
+
     let app_bg = app.clone();
-    let rec_dir = recordings_dir(&app)?;
     let id = uuid::Uuid::new_v4().to_string();
     let model_name = opts.model_name.clone();
-
-    // If the source already lives in our recordings dir (i.e. it came from the
-    // recorder, already 16 kHz mono), transcribe it in place — don't duplicate.
-    let already_ours = std::path::Path::new(&audio_path).parent() == Some(rec_dir.as_path());
-    let dest = rec_dir.join(format!("{id}.wav"));
-    let dest_str = if already_ours {
-        audio_path.clone()
-    } else {
-        dest.display().to_string()
-    };
+    let audio_path = rec.audio_path.clone();
 
     // Resolve (and require) the installed model before doing any work.
     let model_path = models::installed_model_path(&app, &opts.model_name)?;
 
-    // Heavy work (decode, resample, inference, encode) off the UI thread (§14.8).
-    let dest_for_bg = dest.clone();
-    let (result, _duration) = tauri::async_runtime::spawn_blocking(move || -> AppResult<_> {
-        let src = std::path::Path::new(&audio_path);
-        let (samples, duration_ms) = transcribe::load_wav_16k_mono(src)?;
-        // Store a canonical 16 kHz mono copy unless we're already using one.
-        if !already_ours {
-            transcribe::write_wav_16k_mono(&dest_for_bg, &samples)?;
-        }
-        let result = transcribe::transcribe_samples(&model_path, &samples, &opts, move |p| {
+    // Heavy work (decode, inference) off the UI thread (§14.8).
+    let result = tauri::async_runtime::spawn_blocking(move || -> AppResult<_> {
+        let (samples, _) = transcribe::load_audio_16k_mono(std::path::Path::new(&audio_path))?;
+        transcribe::transcribe_samples(&model_path, &samples, &opts, move |p| {
             let _ = app_bg.emit("transcribe://progress", TranscribeProgress { progress: p });
-        })?;
-        Ok((result, duration_ms))
+        })
     })
     .await
     .map_err(|e| AppError::Other(format!("task join: {e}")))??;
@@ -148,14 +241,15 @@ pub async fn transcribe_file(
     let ts = now_ms();
     let record = NewTranscription {
         id: id.clone(),
-        title: default_title(&result.text),
+        title: default_title(&result.text, &rec.name),
         text: result.text,
         language: result.language,
         model: model_name,
-        audio_path: dest_str,
+        audio_path: rec.audio_path,
         duration_ms: result.duration_ms,
         created_at: ts,
         updated_at: ts,
+        recording_id: Some(recording_id),
         segments: result.segments,
     };
 
@@ -184,12 +278,11 @@ pub fn update_title(db: State<'_, Db>, id: String, title: String) -> AppResult<(
     db.update_title(&id, &title, now_ms())
 }
 
+/// Delete a transcript. The recording it came from is left alone — it lives in
+/// the recordings list and is deleted from there.
 #[tauri::command]
 pub fn delete_transcription(db: State<'_, Db>, id: String) -> AppResult<()> {
-    let audio_path = db.delete_transcription(&id)?;
-    // Best-effort removal of the audio file (spec §6: physical delete).
-    let _ = std::fs::remove_file(&audio_path);
-    Ok(())
+    db.delete_transcription(&id)
 }
 
 /// Export a transcription to `dest_path` in the given format ("txt"|"srt"|"md")
@@ -216,10 +309,11 @@ pub fn suggested_export_name(db: State<'_, Db>, id: String, format: String) -> A
     Ok(crate::export::suggested_filename(&detail, &format))
 }
 
-/// Read a transcription's audio file as raw bytes (returned as an efficient
-/// ArrayBuffer, not JSON) so the frontend can play it via a Blob URL.
+/// Read the audio a transcription was made from, as raw bytes (an efficient
+/// ArrayBuffer, not JSON) for playback via a Blob URL. Errors with `NotFound` if
+/// the recording has since been deleted — the caller hides the player.
 #[tauri::command]
-pub fn read_recording(db: State<'_, Db>, id: String) -> AppResult<tauri::ipc::Response> {
+pub fn read_transcription_audio(db: State<'_, Db>, id: String) -> AppResult<tauri::ipc::Response> {
     let detail = db.get_transcription(&id)?;
     let bytes = std::fs::read(&detail.audio_path)
         .map_err(|e| AppError::NotFound(format!("audio file: {e}")))?;
@@ -252,11 +346,24 @@ pub fn resume_recording(state: State<'_, audio::RecorderState>) -> AppResult<()>
     audio::resume(&state)
 }
 
-/// Stop recording and return the finalized 16 kHz mono WAV path + duration.
-/// The frontend then calls `transcribe_file` on it (record → transcribe → save).
+/// Stop recording, finalize the 16 kHz mono WAV, and save it to the recordings
+/// library. Nothing is transcribed here: the user picks the recording from the
+/// list when (and if) they want a transcript. `name` is supplied by the
+/// frontend, which knows the user's locale for the default timestamp label.
 #[tauri::command]
-pub fn stop_recording(state: State<'_, audio::RecorderState>) -> AppResult<audio::RecordingResult> {
-    audio::stop(&state)
+pub fn stop_recording(
+    app: tauri::AppHandle,
+    state: State<'_, audio::RecorderState>,
+    name: Option<String>,
+) -> AppResult<Recording> {
+    let result = audio::stop(&state)?;
+    let name = name
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "録音".to_string());
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = PathBuf::from(&result.audio_path);
+    save_recording(&app, id, name, path, result.duration_ms, "mic")
 }
 
 // ---- Settings (Phase 5) ---------------------------------------------------

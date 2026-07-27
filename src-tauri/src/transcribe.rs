@@ -1,7 +1,9 @@
 //! Local transcription with whisper-rs + audio loading/resampling.
 //!
 //! Whisper requires **16 kHz, mono, f32** samples in [-1, 1] (spec §14.1), so
-//! any input WAV is downmixed to mono and resampled to 16 kHz before inference.
+//! any input audio is downmixed to mono and resampled to 16 kHz before
+//! inference. WAV is decoded with hound; compressed formats (mp3/m4a/flac/ogg)
+//! go through symphonia. Both converge on the same downmix + resample path.
 //! Inference is CPU-bound and blocking; callers must run `transcribe_samples`
 //! on a blocking thread (`spawn_blocking`) so the UI stays responsive (§4, §14.8).
 //! Progress is reported via the `transcribe://progress` event (§7.5).
@@ -26,8 +28,6 @@ pub struct TranscribeOptions {
     pub model_name: String,
     /// BCP-47-ish language code, or None / "auto" to auto-detect.
     pub language: Option<String>,
-    /// Translate to English instead of transcribing in the source language.
-    pub translate: bool,
     /// Worker threads; None lets whisper.cpp pick a default.
     pub threads: Option<i32>,
 }
@@ -37,6 +37,116 @@ pub struct TranscriptResult {
     pub language: Option<String>,
     pub segments: Vec<Segment>,
     pub duration_ms: i64,
+}
+
+/// Load any supported audio file → 16 kHz mono f32 samples + duration in ms.
+/// WAV is handled by hound; other formats (mp3/m4a/flac/ogg) by symphonia.
+pub fn load_audio_16k_mono(path: &Path) -> AppResult<(Vec<f32>, i64)> {
+    let is_wav = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if is_wav {
+        load_wav_16k_mono(path)
+    } else {
+        load_compressed_16k_mono(path)
+    }
+}
+
+/// Decode a compressed audio file (mp3/m4a/flac/ogg/…) with symphonia and
+/// return 16 kHz mono f32 samples plus its duration in ms.
+fn load_compressed_16k_mono(path: &Path) -> AppResult<(Vec<f32>, i64)> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file =
+        std::fs::File::open(path).map_err(|e| AppError::Audio(format!("open audio: {e}")))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    // The extension helps the probe pick a demuxer without sniffing bytes.
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| AppError::Audio(format!("probe audio: {e}")))?;
+    let mut format = probed.format;
+
+    let track = format
+        .default_track()
+        .ok_or_else(|| AppError::Audio("no audio track in file".into()))?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| AppError::Audio(format!("unsupported codec: {e}")))?;
+
+    // Filled in from the first decoded frame (params can be absent up front).
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(TARGET_SR);
+    let mut channels = track
+        .codec_params
+        .channels
+        .map(|c| c.count())
+        .unwrap_or(1)
+        .max(1);
+
+    let mut interleaved: Vec<f32> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            // Clean end of stream (symphonia signals EOF as an IoError).
+            Err(SymphoniaError::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break
+            }
+            Err(SymphoniaError::ResetRequired) => break,
+            Err(e) => return Err(AppError::Audio(format!("read packet: {e}"))),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                sample_rate = spec.rate;
+                channels = spec.channels.count().max(1);
+                // (Re)allocate the interleave buffer to fit this frame.
+                if sample_buf.is_none() {
+                    sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                }
+                if let Some(buf) = sample_buf.as_mut() {
+                    buf.copy_interleaved_ref(decoded);
+                    interleaved.extend_from_slice(buf.samples());
+                }
+            }
+            // A recoverable decode hiccup — skip this packet, keep going.
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(e) => return Err(AppError::Audio(format!("decode: {e}"))),
+        }
+    }
+
+    if interleaved.is_empty() {
+        return Err(AppError::Audio("no audio decoded from file".into()));
+    }
+
+    let mono = downmix(&interleaved, channels);
+    let samples = resample_mono(&mono, sample_rate, TARGET_SR)?;
+    let duration_ms = (samples.len() as f64 / TARGET_SR as f64 * 1000.0).round() as i64;
+    Ok((samples, duration_ms))
 }
 
 /// Load a WAV file and return 16 kHz mono f32 samples plus its duration in ms.
@@ -167,7 +277,6 @@ pub fn transcribe_samples(
     if let Some(t) = opts.threads {
         params.set_n_threads(t);
     }
-    params.set_translate(opts.translate);
 
     let explicit_lang = opts
         .language
@@ -238,6 +347,24 @@ mod tests {
         assert_eq!(downmix(&stereo, 2), vec![0.5, 0.5]);
     }
 
+    // Decode a real compressed file (path via WN_DECODE_FILE) through the
+    // symphonia path and sanity-check duration + sample validity. Ignored by
+    // default. Run: WN_DECODE_FILE=/path/to/tone.mp3 cargo test -- --ignored decodes_compressed --nocapture
+    #[test]
+    #[ignore]
+    fn decodes_compressed() {
+        let path = std::env::var("WN_DECODE_FILE").expect("set WN_DECODE_FILE");
+        let (samples, duration_ms) = load_audio_16k_mono(std::path::Path::new(&path)).unwrap();
+        eprintln!("{path}: {} samples, {duration_ms} ms", samples.len());
+        assert!(!samples.is_empty(), "decoded some samples");
+        assert!(samples.iter().all(|v| v.is_finite()), "all finite");
+        // ~3 s tone; allow generous margin for codec priming/edges.
+        assert!(
+            (2_500..=3_500).contains(&duration_ms),
+            "expected ~3000 ms, got {duration_ms}"
+        );
+    }
+
     #[test]
     fn resample_noop_when_same_rate() {
         let s = vec![0.1, 0.2, 0.3];
@@ -287,7 +414,6 @@ mod tests {
         let opts = TranscribeOptions {
             model_name: "ggml-tiny".into(),
             language: Some("en".into()),
-            translate: false,
             threads: Some(4),
         };
         let result = transcribe_samples(&model, &samples, &opts, |_| {}).unwrap();

@@ -45,6 +45,11 @@ whisper-rs = "0.16"
 hound = "3"
 rubato = "0.15"
 
+# Compressed-audio import (mp3/m4a/flac/ogg): symphonia is a pure-Rust decoder,
+# so it adds no system dependency. WAV still goes through hound; everything else
+# is decoded here, then downmixed + resampled like any other input.
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "alac", "isomp4", "flac", "ogg", "vorbis"] }
+
 # Recording (Phase 3): cross-platform audio capture.
 cpal = "0.15"
 

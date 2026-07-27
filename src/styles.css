@@ -460,6 +460,7 @@ code,
 }
 
 .field select,
+.field input[type="text"],
 .search,
 .title-input {
   padding: var(--sp-2) var(--sp-3);
@@ -472,6 +473,7 @@ code,
 }
 
 .field select:focus,
+.field input[type="text"]:focus,
 .search:focus,
 .title-input:focus {
   outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent);
@@ -479,12 +481,10 @@ code,
   border-color: var(--accent);
 }
 
-.field.checkbox {
-  flex-direction: row;
-  align-items: center;
-  gap: var(--sp-2);
-  align-self: flex-end;
-  padding-bottom: 6px;
+/* Takes the leftover width in a row of fields (e.g. the recording name). */
+.field.grow {
+  flex: 1;
+  min-width: 200px;
 }
 
 .field-row {
@@ -520,9 +520,11 @@ code,
   flex: 1;
 }
 
+/* The "transcribe this recording" form, inside a recording's detail pane. */
 .transcribe-panel {
   padding: var(--sp-4);
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
   background: var(--bg-elevated);
   display: flex;
   flex-direction: column;
@@ -533,6 +535,32 @@ code,
   display: flex;
   align-items: center;
   gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+
+.recording-transcribe {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-4) 0;
+}
+
+/* A chip for a neutral/absent state ("未文字起こし"). */
+.chip.muted-chip {
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+  color: var(--text-muted);
+}
+
+/* An inline, text-styled action inside a sentence. */
+.btn.link {
+  background: none;
+  border: none;
+  padding: 0 0 0 var(--sp-1);
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .history-list {

@@ -11,8 +11,8 @@ import type {
   DeviceInfo,
   DownloadProgress,
   ModelInfo,
+  Recording,
   RecordingLevel,
-  RecordingResult,
   Settings,
   TranscribeOptions,
   TranscribeProgress,
@@ -50,7 +50,7 @@ export function onModelDownloadProgress(
   );
 }
 
-// ---- Transcription + history (Phase 2) -------------------------------------
+// ---- Recordings (the audio library) ----------------------------------------
 
 /** Open a native file picker for an audio file. Returns the path or null. */
 export async function pickAudioFile(): Promise<string | null> {
@@ -64,11 +64,48 @@ export async function pickAudioFile(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-export function transcribeFile(
-  audioPath: string,
+export function listRecordings(query?: string): Promise<Recording[]> {
+  return invoke<Recording[]>("list_recordings", { query: query ?? null });
+}
+
+export function getRecording(id: string): Promise<Recording> {
+  return invoke<Recording>("get_recording", { id });
+}
+
+export function renameRecording(id: string, name: string): Promise<void> {
+  return invoke<void>("rename_recording", { id, name });
+}
+
+/** Delete a recording and its audio file. Transcripts made from it are kept. */
+export function deleteRecording(id: string): Promise<void> {
+  return invoke<void>("delete_recording", { id });
+}
+
+/** Copy an external audio file into the library (decoded to 16 kHz mono WAV). */
+export function importRecording(
+  srcPath: string,
+  name?: string,
+): Promise<Recording> {
+  return invoke<Recording>("import_recording", { srcPath, name: name ?? null });
+}
+
+/** Read a recording's audio bytes as an ArrayBuffer (for a Blob URL player). */
+export function readRecordingAudio(id: string): Promise<ArrayBuffer> {
+  return invoke<ArrayBuffer>("read_recording_audio", { id });
+}
+
+// ---- Transcription + history (Phase 2) -------------------------------------
+
+/** Transcribe a recording from the library. Subscribe to
+ *  {@link onTranscribeProgress} for progress. */
+export function transcribeRecording(
+  recordingId: string,
   opts: TranscribeOptions,
 ): Promise<TranscriptionDetail> {
-  return invoke<TranscriptionDetail>("transcribe_file", { audioPath, opts });
+  return invoke<TranscriptionDetail>("transcribe_recording", {
+    recordingId,
+    opts,
+  });
 }
 
 export function listTranscriptions(
@@ -119,9 +156,10 @@ export async function exportTranscription(
   return invoke<string>("export_transcription", { id, format, destPath: dest });
 }
 
-/** Read a recording's audio bytes as an ArrayBuffer (for a Blob URL player). */
-export function readRecording(id: string): Promise<ArrayBuffer> {
-  return invoke<ArrayBuffer>("read_recording", { id });
+/** Read the audio a transcription was made from, as an ArrayBuffer. Rejects
+ *  with NotFound if the recording has since been deleted. */
+export function readTranscriptionAudio(id: string): Promise<ArrayBuffer> {
+  return invoke<ArrayBuffer>("read_transcription_audio", { id });
 }
 
 /** Subscribe to transcription progress (0-100). Returns an unlisten function. */
@@ -151,8 +189,9 @@ export function resumeRecording(): Promise<void> {
   return invoke<void>("resume_recording");
 }
 
-export function stopRecording(): Promise<RecordingResult> {
-  return invoke<RecordingResult>("stop_recording");
+/** Stop capturing and save the WAV to the library. Returns the new recording. */
+export function stopRecording(name: string | null): Promise<Recording> {
+  return invoke<Recording>("stop_recording", { name });
 }
 
 /** Subscribe to recording level/timer updates. Returns an unlisten function. */

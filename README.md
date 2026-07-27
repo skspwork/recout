@@ -109,7 +109,9 @@ whisper-notes/
 - [x] **Phase 0** — Scaffold, error/logging foundation, SQLite schema + migrations.
 - [x] **Phase 1** — Model catalog + download (progress) + list + delete.
 - [x] **Phase 2** — File-input transcription (whisper-rs), segments, history.
-- [x] **Phase 3** — Recording (cpal → 16 kHz mono WAV), meter/timer, auto-transcribe.
+- [x] **Phase 3** — Recording (cpal → 16 kHz mono WAV), meter/timer.
+- [x] **Phase 3.5** — Recordings library: audio is saved first, then transcribed
+      on demand from the list (a recording can be transcribed more than once).
 - [x] **Phase 4** — History: FTS search, title edit, copy, export (txt/srt/md), playback, delete.
 - [x] **Phase 5** — Settings (default model/language/threads, update toggle).
 - [x] **Phase 6** — Auto-update (updater plugin, startup check, update dialog).

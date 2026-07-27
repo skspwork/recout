@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
-import { exportTranscription, readRecording, updateTitle } from "../api";
+import {
+  exportTranscription,
+  readTranscriptionAudio,
+  updateTitle,
+} from "../api";
 import type { TranscriptionDetail } from "../types";
 import { formatDuration } from "../lib/format";
 
@@ -16,19 +20,26 @@ export default function HistoryDetail({
   const [editing, setEditing] = useState(false);
   const [copied, setCopied] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioMissing, setAudioMissing] = useState(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
 
-  // Load the recording as a Blob URL for playback; revoke on change/unmount.
+  // Load the source recording as a Blob URL for playback; revoke on
+  // change/unmount. It may be gone (deleted from the recordings list) — then we
+  // simply show no player.
   useEffect(() => {
     let url: string | null = null;
     let cancelled = false;
-    readRecording(detail.id)
+    setAudioUrl(null);
+    setAudioMissing(false);
+    readTranscriptionAudio(detail.id)
       .then((buf) => {
         if (cancelled) return;
         url = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
         setAudioUrl(url);
       })
-      .catch(() => setAudioUrl(null));
+      .catch(() => {
+        if (!cancelled) setAudioMissing(true);
+      });
     return () => {
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
@@ -106,6 +117,9 @@ export default function HistoryDetail({
 
       {audioUrl && (
         <audio className="audio-player" controls src={audioUrl} preload="none" />
+      )}
+      {audioMissing && (
+        <p className="muted small-note">元の録音は削除されています。</p>
       )}
 
       <div className="export-row">

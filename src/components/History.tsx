@@ -6,16 +6,16 @@ import {
 } from "../api";
 import type { TranscriptionDetail, TranscriptionSummary } from "../types";
 import { formatDuration } from "../lib/format";
-import TranscribePanel from "./TranscribePanel";
+import { useSession } from "../lib/session";
 import HistoryDetail from "./HistoryDetail";
 
 export default function History() {
+  const { autoSelectId, consumeAutoSelect } = useSession();
   const [items, setItems] = useState<TranscriptionSummary[] | null>(null);
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<TranscriptionDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [showImport, setShowImport] = useState(false);
 
   const refresh = useCallback(
     async (q: string) => {
@@ -42,11 +42,14 @@ export default function History() {
     getTranscription(selectedId).then(setDetail).catch((e) => setError(errMsg(e)));
   }, [selectedId]);
 
-  const onTranscribed = async (d: TranscriptionDetail) => {
-    setShowImport(false);
-    await refresh(query);
-    setSelectedId(d.id);
-  };
+  // A transcription finished (or the recordings view asked us to open one) —
+  // possibly started before the user navigated here. Refresh and open it.
+  useEffect(() => {
+    if (!autoSelectId) return;
+    const id = autoSelectId;
+    refresh(query).then(() => setSelectedId(id));
+    consumeAutoSelect();
+  }, [autoSelectId, consumeAutoSelect, refresh, query]);
 
   const onDelete = async (id: string) => {
     try {
@@ -69,12 +72,7 @@ export default function History() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <button className="btn" onClick={() => setShowImport((v) => !v)}>
-            {showImport ? "閉じる" : "＋ 文字起こし"}
-          </button>
         </div>
-
-        {showImport && <TranscribePanel onDone={onTranscribed} />}
 
         {error && <div className="error-box">{error}</div>}
 
@@ -85,7 +83,7 @@ export default function History() {
               <p className="muted">
                 {query
                   ? "一致する履歴がありません。"
-                  : "まだ履歴がありません。「＋ 文字起こし」から始めましょう。"}
+                  : "まだ履歴がありません。「録音一覧」から録音を選んで文字起こししてください。"}
               </p>
             </div>
           )}

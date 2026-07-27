@@ -36,13 +36,29 @@ export interface DownloadProgress {
   error: string | null;
 }
 
+// ---- Recordings (the audio library) ---------------------------------------
+
+/** A saved audio file: captured from the mic or imported. Transcribing is a
+ *  separate, later step — a recording may have zero, one, or many transcripts. */
+export interface Recording {
+  id: string;
+  name: string;
+  audioPath: string;
+  durationMs: number;
+  /** 0 when unknown (rows backfilled from a pre-v2 database). */
+  sizeBytes: number;
+  source: "mic" | "import";
+  createdAt: number;
+  transcriptionCount: number;
+  latestTranscriptionId: string | null;
+}
+
 // ---- Transcription (Phase 2) ----------------------------------------------
 
-/** Options passed to `transcribe_file`. */
+/** Options passed to `transcribe_recording`. */
 export interface TranscribeOptions {
   modelName: string;
   language: string | null; // null or "auto" => auto-detect
-  translate: boolean;
   threads: number | null;
 }
 
@@ -76,6 +92,8 @@ export interface TranscriptionDetail {
   durationMs: number;
   createdAt: number;
   updatedAt: number;
+  /** null once the source recording has been deleted. */
+  recordingId: string | null;
   segments: Segment[];
 }
 
@@ -91,12 +109,6 @@ export interface DeviceInfo {
   id: string;
   name: string;
   isDefault: boolean;
-}
-
-/** Result of stopping a recording. */
-export interface RecordingResult {
-  audioPath: string;
-  durationMs: number;
 }
 
 /** Payload for the `recording://level` event. */

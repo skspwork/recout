@@ -113,6 +113,7 @@ mod tests {
             duration_ms: 65_000,
             created_at: 0,
             updated_at: 0,
+            recording_id: Some("rec1".into()),
             segments: vec![
                 Segment {
                     idx: 0,
